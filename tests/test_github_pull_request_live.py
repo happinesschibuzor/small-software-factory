@@ -1,4 +1,7 @@
 
+import tempfile
+from pathlib import Path
+
 from small_software_factory.github_client import (
     GitHubAPIError,
     GitHubClient,
@@ -7,20 +10,42 @@ from small_software_factory.github_client import (
 OWNER = "happinesschibuzor"
 REPOSITORY = "software-factory-test"
 
-HEAD_BRANCH = "factory/github-push-integration-test"
 BASE_BRANCH = "main"
+
+BRANCH_STATE_FILE = (
+    Path(tempfile.gettempdir())
+    / "small-software-factory-github-push-branch.txt"
+)
 
 
 def main():
     client = GitHubClient()
 
+    if not BRANCH_STATE_FILE.is_file():
+        raise RuntimeError(
+            "No pushed integration-test branch was found. "
+            "Run tests/test_github_push_live.py first."
+        )
+
+    head_branch = BRANCH_STATE_FILE.read_text(
+        encoding="utf-8"
+    ).strip()
+
+    if not head_branch.startswith("factory/github-push-test-"):
+        raise RuntimeError(
+            "The saved branch name is invalid. "
+            "Run the push integration test again."
+        )
+
     print("\nCreating GitHub Pull Request...")
+    print(f"Head branch: {head_branch}")
+    print(f"Base branch: {BASE_BRANCH}")
 
     try:
         result = client.create_pull_request(
             owner=OWNER,
             repository=REPOSITORY,
-            head=HEAD_BRANCH,
+            head=head_branch,
             base=BASE_BRANCH,
             title="test: verify software factory GitHub integration",
             body=(
@@ -45,6 +70,9 @@ def main():
         print(f"Head branch: {result['head']}")
         print(f"Base branch: {result['base']}")
         print(f"URL: {result['url']}")
+
+        BRANCH_STATE_FILE.unlink(missing_ok=True)
+        print("\nTemporary branch information removed.")
 
     except GitHubAPIError as error:
         print(f"\nGitHub API error: {error}")

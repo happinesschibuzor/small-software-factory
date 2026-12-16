@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
@@ -20,6 +20,14 @@ GITHUB_API_URL = "https://api.github.com"
 GITHUB_API_VERSION = "2022-11-28"
 DEFAULT_TIMEOUT = 30
 DEFAULT_CLONE_TIMEOUT = 300
+
+PROTECTED_BRANCHES = {
+    "main",
+    "master",
+    "develop",
+}
+
+PROTECTED_BRANCH_PREFIXES = ("release/",)
 
 
 class GitHubAPIError(Exception):
@@ -41,22 +49,148 @@ class GitHubClient:
         self.token = token or os.getenv("GITHUB_TOKEN")
         self.timeout = timeout
 
-        if not self.token:
+        if not isinstance(self.token, str) or not self.token.strip():
             raise ValueError(
                 "GITHUB_TOKEN is missing. Add it to your .env file."
             )
 
+        self.token = self.token.strip()
+
         if not isinstance(self.timeout, int) or isinstance(self.timeout, bool):
-            raise ValueError(  # noqa: TRY004 - Preserve the existing validation contract.
+            raise ValueError(  # noqa: TRY004
                 "Timeout must be a positive integer."
             )
 
         if self.timeout <= 0:
             raise ValueError("Timeout must be a positive integer.")
 
-    def _request(self, method, endpoint, data=None):
-        if not endpoint.startswith("/") or endpoint.startswith("//"):
+    @staticmethod
+    def is_protected_branch(branch_name: str) -> bool:
+        """Return whether automated pushes are blocked on a branch."""
+
+        if not isinstance(branch_name, str):
+            return False
+
+        return (
+            branch_name in PROTECTED_BRANCHES
+            or any(
+                branch_name.startswith(prefix)
+                for prefix in PROTECTED_BRANCH_PREFIXES
+            )
+        )
+
+    @staticmethod
+    def _validate_owner(owner: str) -> str:
+        """Validate a GitHub owner name."""
+
+        if not isinstance(owner, str) or not owner.strip():
+            raise ValueError("GitHub repository owner is required.")
+
+        owner = owner.strip()
+
+        if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
+            raise ValueError("Invalid GitHub owner name.")
+
+        return owner
+
+    @staticmethod
+    def _validate_repository(repository: str) -> str:
+        """Validate a GitHub repository name."""
+
+        if not isinstance(repository, str) or not repository.strip():
+            raise ValueError("GitHub repository name is required.")
+
+        repository = repository.strip()
+
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", repository):
+            raise ValueError("Invalid GitHub repository name.")
+
+        return repository
+
+    @staticmethod
+    def _validate_timeout(timeout: int, label: str) -> None:
+        """Validate a timeout value."""
+
+        if (
+            not isinstance(timeout, int)
+            or isinstance(timeout, bool)
+            or timeout <= 0
+        ):
+            raise ValueError(
+                f"{label} timeout must be a positive integer."
+            )
+
+    @staticmethod
+    def _validate_branch_name(branch: str) -> str:
+        """Validate a Git branch name using Git itself."""
+
+        if not isinstance(branch, str) or not branch.strip():
+            raise ValueError("Branch name is required.")
+
+        branch = branch.strip()
+
+        if "\x00" in branch:
+            raise ValueError("Invalid branch name.")
+
+        try:
+            result = subprocess.run(
+                ["git", "check-ref-format", "--branch", branch],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError(
+                "Could not validate the Git branch name."
+            ) from None
+
+        if result.returncode != 0:
+            raise ValueError("Invalid Git branch name.")
+
+        return branch
+
+    @staticmethod
+    def _validate_api_endpoint(endpoint: str) -> str:
+        """Reject unsafe or malformed API endpoints."""
+
+        if not isinstance(endpoint, str) or not endpoint:
             raise ValueError("Invalid GitHub API endpoint.")
+
+        if (
+            not endpoint.startswith("/")
+            or endpoint.startswith("//")
+            or any(ord(char) < 32 or ord(char) == 127 for char in endpoint)
+        ):
+            raise ValueError("Invalid GitHub API endpoint.")
+
+        parsed = urlsplit(endpoint)
+
+        if (
+            parsed.scheme
+            or parsed.netloc
+            or parsed.query
+            or parsed.fragment
+            or any(part in {".", ".."} for part in parsed.path.split("/"))
+        ):
+            raise ValueError("Invalid GitHub API endpoint.")
+
+        return endpoint
+
+    def _request(self, method, endpoint, data=None):
+        """Send an authenticated GitHub API request."""
+
+        endpoint = self._validate_api_endpoint(endpoint)
+
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError("HTTP method is required.")
+
+        method = method.upper()
+
+        if method not in {"GET", "POST", "PATCH", "PUT", "DELETE"}:
+            raise ValueError("Unsupported GitHub API method.")
 
         url = f"{GITHUB_API_URL}{endpoint}"
 
@@ -70,14 +204,20 @@ class GitHubClient:
         body = None
 
         if data is not None:
-            body = json.dumps(data).encode("utf-8")
+            try:
+                body = json.dumps(data).encode("utf-8")
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "GitHub API request data must be JSON serializable."
+                ) from None
+
             headers["Content-Type"] = "application/json"
 
         request = Request(
             url=url,
             data=body,
             headers=headers,
-            method=method.upper(),
+            method=method,
         )
 
         try:
@@ -87,15 +227,28 @@ class GitHubClient:
                 if not response_body:
                     return {}
 
-                return json.loads(response_body.decode("utf-8"))
+                result = json.loads(response_body.decode("utf-8"))
+
+                if not isinstance(result, dict):
+                    raise GitHubAPIError(
+                        "GitHub returned an unexpected response format."
+                    )
+
+                return result
 
         except HTTPError as error:
             try:
                 error_body = json.loads(error.read().decode("utf-8"))
-                message = error_body.get(
-                    "message",
-                    "GitHub API request failed.",
+
+                message = (
+                    error_body.get(
+                        "message",
+                        "GitHub API request failed.",
+                    )
+                    if isinstance(error_body, dict)
+                    else "GitHub API request failed."
                 )
+
             except (json.JSONDecodeError, UnicodeDecodeError):
                 message = "GitHub API request failed."
 
@@ -114,26 +267,27 @@ class GitHubClient:
                 "GitHub API request timed out."
             ) from None
 
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             raise GitHubAPIError(
                 "GitHub returned an invalid JSON response."
             ) from None
 
     def get_authenticated_user(self):
+        """Return the authenticated GitHub user."""
+
         return self._request(
             method="GET",
             endpoint="/user",
         )
 
     def get_repository(self, owner, repository):
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("GitHub repository owner is required.")
+        """Retrieve repository information."""
 
-        if not isinstance(repository, str) or not repository.strip():
-            raise ValueError("GitHub repository name is required.")
+        owner = self._validate_owner(owner)
+        repository = self._validate_repository(repository)
 
-        owner = quote(owner.strip(), safe="")
-        repository = quote(repository.strip(), safe="")
+        owner = quote(owner, safe="")
+        repository = quote(repository, safe="")
 
         return self._request(
             method="GET",
@@ -141,10 +295,15 @@ class GitHubClient:
         )
 
     def check_repository_access(self, owner, repository):
+        """Check authentication and repository permissions."""
+
         user = self.get_authenticated_user()
         repo = self.get_repository(owner, repository)
 
         permissions = repo.get("permissions", {})
+
+        if not isinstance(permissions, dict):
+            permissions = {}
 
         return {
             "authenticated": True,
@@ -206,6 +365,8 @@ else:
         return askpass_command
 
     def _authenticated_git_environment(self, askpass_command):
+        """Create an environment for authenticated Git operations."""
+
         environment = os.environ.copy()
 
         environment["GIT_USERNAME"] = "x-access-token"
@@ -222,6 +383,21 @@ else:
         environment=None,
         cwd=None,
     ):
+        """Run a Git command with bounded execution time."""
+
+        self._validate_timeout(timeout, "Git operation")
+
+        if (
+            not isinstance(command, list)
+            or not command
+            or any(
+                not isinstance(argument, str)
+                or "\x00" in argument
+                for argument in command
+            )
+        ):
+            raise ValueError("Invalid Git command.")
+
         try:
             return subprocess.run(
                 command,
@@ -245,6 +421,29 @@ else:
                 f"Could not execute Git: {error}"
             ) from None
 
+    def _clean_failed_clone(
+        self,
+        target: Path,
+        destination_existed: bool,
+    ) -> None:
+        """Clean up a failed clone without leaving partial repository data."""
+
+        if not target.exists():
+            return
+
+        if not destination_existed:
+            shutil.rmtree(target, ignore_errors=True)
+            return
+
+        for child in target.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+
     def clone_repository(
         self,
         owner: str,
@@ -253,45 +452,22 @@ else:
         branch: str | None = None,
         timeout: int = DEFAULT_CLONE_TIMEOUT,
     ) -> dict[str, Any]:
+        """Clone a GitHub repository using temporary authentication."""
 
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("Repository owner is required.")
-
-        if not isinstance(repository, str) or not repository.strip():
-            raise ValueError("Repository name is required.")
-
-        owner = owner.strip()
-        repository = repository.strip()
-
-        if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
-            raise ValueError("Invalid GitHub owner name.")
-
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", repository):
-            raise ValueError("Invalid GitHub repository name.")
-
-        if branch is not None and (
-            not isinstance(branch, str)
-            or not branch.strip()
-            or branch.startswith("-")
-            or "\x00" in branch
-        ):
-            raise ValueError("Invalid branch name.")
-
-        if (
-            not isinstance(timeout, int)
-            or isinstance(timeout, bool)
-            or timeout <= 0
-        ):
-            raise ValueError(
-                "Clone timeout must be a positive integer."
-            )
+        owner = self._validate_owner(owner)
+        repository = self._validate_repository(repository)
+        self._validate_timeout(timeout, "Clone")
 
         if not isinstance(destination, str) or not destination.strip():
             raise ValueError("Clone destination is required.")
 
-        target = Path(destination).expanduser().resolve()
+        if branch is not None:
+            branch = self._validate_branch_name(branch)
 
-        if target.exists():
+        target = Path(destination).expanduser().resolve()
+        destination_existed = target.exists()
+
+        if destination_existed:
             if not target.is_dir():
                 raise ValueError(
                     "Clone destination exists and is not a directory."
@@ -304,57 +480,62 @@ else:
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
 
-        clone_url = (
-            f"https://github.com/{owner}/{repository}.git"
-        )
+        clone_url = f"https://github.com/{owner}/{repository}.git"
 
-        with tempfile.TemporaryDirectory(
-            prefix="software-factory-git-"
-        ) as temporary_directory:
+        try:
+            with tempfile.TemporaryDirectory(
+                prefix="software-factory-git-"
+            ) as temporary_directory:
 
-            temp_path = Path(temporary_directory)
-            askpass_command = self._create_askpass(temp_path)
+                temp_path = Path(temporary_directory)
+                askpass_command = self._create_askpass(temp_path)
 
-            environment = self._authenticated_git_environment(
-                askpass_command
-            )
+                environment = self._authenticated_git_environment(
+                    askpass_command
+                )
 
-            command = ["git", "clone"]
+                command = ["git", "clone"]
 
-            if branch:
-                command.extend(["--branch", branch])
+                if branch:
+                    command.extend(["--branch", branch])
 
-            command.extend([
-                "--",
-                clone_url,
-                str(target),
-            ])
+                command.extend([
+                    "--",
+                    clone_url,
+                    str(target),
+                ])
 
-            try:
                 result = self._run_git(
                     command,
                     timeout=timeout,
                     environment=environment,
                 )
 
-            except GitHubAPIError:
-                shutil.rmtree(target, ignore_errors=True)
-                raise
+                if result.returncode != 0:
+                    detail = (
+                        result.stderr.strip()
+                        or result.stdout.strip()
+                        or "Unknown Git error."
+                    )
 
-            if result.returncode != 0:
-                shutil.rmtree(target, ignore_errors=True)
+                    # Never include the authentication token in an error.
+                    detail = detail.replace(self.token, "[REDACTED]")
 
+                    raise GitHubAPIError(
+                        f"Git repository cloning failed: {detail}"
+                    )
+
+            if not (target / ".git").exists():
                 raise GitHubAPIError(
-                    result.stderr.strip()
-                    or "Git repository cloning failed."
+                    "Git clone completed without creating a repository."
                 )
 
-        if not (target / ".git").exists():
-            shutil.rmtree(target, ignore_errors=True)
-
-            raise GitHubAPIError(
-                "Git clone completed without creating a repository."
+        except Exception:
+            self._clean_failed_clone(
+                target,
+                destination_existed,
             )
+            raise
 
         return {
             "status": "success",
@@ -373,42 +554,25 @@ else:
         timeout: int = DEFAULT_CLONE_TIMEOUT,
     ) -> dict[str, Any]:
         """
-        Push an existing local branch to the verified GitHub origin.
+        Push a local feature branch to the verified GitHub origin.
 
-        Uses a normal, non-force push.
+        Protected branches are rejected.
+        Force pushes are never used.
+        Repository-controlled pre-push hooks are disabled.
         """
 
         if not isinstance(repository_path, str) or not repository_path.strip():
             raise ValueError("Repository path is required.")
 
-        if not isinstance(owner, str) or not owner.strip():
-            raise ValueError("GitHub owner is required.")
+        owner = self._validate_owner(owner)
+        repository = self._validate_repository(repository)
+        branch = self._validate_branch_name(branch)
+        self._validate_timeout(timeout, "Push")
 
-        if not isinstance(repository, str) or not repository.strip():
-            raise ValueError("GitHub repository name is required.")
-
-        if not isinstance(branch, str) or not branch.strip():
-            raise ValueError("Branch name is required.")
-
-        if (
-            not isinstance(timeout, int)
-            or isinstance(timeout, bool)
-            or timeout <= 0
-        ):
-            raise ValueError("Push timeout must be a positive integer.")
-
-        owner = owner.strip()
-        repository = repository.strip()
-        branch = branch.strip()
-
-        if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
-            raise ValueError("Invalid GitHub owner name.")
-
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", repository):
-            raise ValueError("Invalid GitHub repository name.")
-
-        if branch.startswith("-") or "\x00" in branch:
-            raise ValueError("Invalid branch name.")
+        if self.is_protected_branch(branch):
+            raise GitHubAPIError(
+                f"Automated pushes are blocked on protected branch: {branch}"
+            )
 
         root = Path(repository_path).expanduser().resolve()
 
@@ -432,8 +596,6 @@ else:
 
             return result.stdout.strip()
 
-        run_local_git("check-ref-format", "--branch", branch)
-
         remote_url = run_local_git(
             "remote",
             "get-url",
@@ -443,15 +605,12 @@ else:
         expected_https = (
             f"https://github.com/{owner}/{repository}.git"
         )
-
         expected_https_without_suffix = (
             f"https://github.com/{owner}/{repository}"
         )
-
         expected_ssh = (
             f"git@github.com:{owner}/{repository}.git"
         )
-
         expected_ssh_without_suffix = (
             f"git@github.com:{owner}/{repository}"
         )
@@ -479,17 +638,23 @@ else:
             prefix="software-factory-push-"
         ) as temporary_directory:
 
-            askpass_command = self._create_askpass(
-                Path(temporary_directory)
-            )
+            temp_path = Path(temporary_directory)
+            askpass_command = self._create_askpass(temp_path)
 
             environment = self._authenticated_git_environment(
                 askpass_command
             )
 
+            # An empty hooks directory prevents repository-controlled
+            # pre-push hooks from executing during automated pushes.
+            empty_hooks = temp_path / "empty-hooks"
+            empty_hooks.mkdir()
+
             result = self._run_git(
                 [
                     "git",
+                    "-c",
+                    f"core.hooksPath={empty_hooks}",
                     "push",
                     "--porcelain",
                     "origin",
@@ -501,10 +666,15 @@ else:
             )
 
         if result.returncode != 0:
-            raise GitHubAPIError(
+            detail = (
                 result.stderr.strip()
                 or result.stdout.strip()
-                or "GitHub branch push failed."
+                or "Unknown Git push error."
+            )
+            detail = detail.replace(self.token, "[REDACTED]")
+
+            raise GitHubAPIError(
+                f"GitHub branch push failed: {detail}"
             )
 
         return {
@@ -527,48 +697,66 @@ else:
         draft: bool = False,
         maintainer_can_modify: bool = True,
     ) -> dict[str, Any]:
-        """Create a GitHub pull request from a feature branch."""
+        """
+        Create a pull request from a feature branch.
 
-        values = {
-            "owner": owner,
-            "repository": repository,
-            "head": head,
-            "base": base,
-            "title": title,
-        }
+        Protected branches may be PR targets, but cannot be PR source
+        branches for automated pull-request creation.
+        """
 
-        for field, value in values.items():
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(
-                    f"{field} must be a non-empty string."
-                )
+        owner = self._validate_owner(owner)
+        repository = self._validate_repository(repository)
+
+        if not isinstance(head, str) or not head.strip():
+            raise ValueError("head must be a non-empty string.")
+
+        if not isinstance(base, str) or not base.strip():
+            raise ValueError("base must be a non-empty string.")
+
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("title must be a non-empty string.")
 
         if not isinstance(body, str):
-            raise ValueError(  # noqa: TRY004 - Preserve the existing validation contract.
-                "body must be a string."
-            )
+            raise ValueError("body must be a string.")  # noqa: TRY004
 
         if not isinstance(draft, bool):
-            raise ValueError(  # noqa: TRY004 - Preserve the existing validation contract.
-                "draft must be a boolean."
-            )
+            raise ValueError("draft must be a boolean.")  # noqa: TRY004
 
         if not isinstance(maintainer_can_modify, bool):
-            raise ValueError(  # noqa: TRY004 - Preserve the existing validation contract.
+            raise ValueError(  # noqa: TRY004
                 "maintainer_can_modify must be a boolean."
             )
 
-        owner = owner.strip()
-        repository = repository.strip()
         head = head.strip()
-        base = base.strip()
+        base = self._validate_branch_name(base)
         title = title.strip()
 
-        if not re.fullmatch(r"[A-Za-z0-9-]+", owner):
-            raise ValueError("Invalid GitHub owner.")
+        # GitHub supports "owner:branch" when creating a PR from a fork.
+        if ":" in head:
+            head_owner, head_branch = head.split(":", 1)
+            head_owner = self._validate_owner(head_owner)
+            head_branch = self._validate_branch_name(head_branch)
 
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", repository):
-            raise ValueError("Invalid GitHub repository name.")
+            if self.is_protected_branch(head_branch):
+                raise GitHubAPIError(
+                    "Automated pull requests cannot use a protected "
+                    f"source branch: {head_branch}"
+                )
+
+            head = f"{head_owner}:{head_branch}"
+        else:
+            head = self._validate_branch_name(head)
+
+            if self.is_protected_branch(head):
+                raise GitHubAPIError(
+                    "Automated pull requests cannot use a protected "
+                    f"source branch: {head}"
+                )
+
+        if ":" not in head and head == base:
+            raise ValueError(
+                "Pull request source and target branches must be different."
+            )
 
         payload = {
             "title": title,
@@ -581,9 +769,21 @@ else:
 
         response = self._request(
             method="POST",
-            endpoint=f"/repos/{owner}/{repository}/pulls",
+            endpoint=(
+                f"/repos/{quote(owner, safe='')}/"
+                f"{quote(repository, safe='')}/pulls"
+            ),
             data=payload,
         )
+
+        response_head = response.get("head")
+        response_base = response.get("base")
+
+        if not isinstance(response_head, dict):
+            response_head = {}
+
+        if not isinstance(response_base, dict):
+            response_base = {}
 
         return {
             "status": "success",
@@ -592,8 +792,9 @@ else:
             "title": response.get("title"),
             "state": response.get("state"),
             "draft": response.get("draft"),
-            "head": response.get("head", {}).get("ref", head),
-            "base": response.get("base", {}).get("ref", base),
+            "head": response_head.get("ref", head),
+            "base": response_base.get("ref", base),
             "url": response.get("html_url"),
             "created": True,
         }
+

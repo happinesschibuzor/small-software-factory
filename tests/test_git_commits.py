@@ -38,11 +38,20 @@ def get_reviewed_fingerprint(repository):
 
 
 def test_generate_branch_name():
-    branch = generate_branch_name(
+    first_branch = generate_branch_name(
+        "Add a subtract function to app.py"
+    )
+    second_branch = generate_branch_name(
         "Add a subtract function to app.py"
     )
 
-    assert branch == "factory/add-a-subtract-function-to-app-py"
+    expected_prefix = (
+        "factory/add-a-subtract-function-to-app-py-"
+    )
+
+    assert first_branch.startswith(expected_prefix)
+    assert second_branch.startswith(expected_prefix)
+    assert first_branch != second_branch
 
 
 def test_generate_branch_name_rejects_empty_ticket():

@@ -3,14 +3,22 @@ import difflib
 import hashlib
 import re
 import subprocess
+import tempfile
+import uuid
 from pathlib import Path
 
 SENSITIVE_FILES = {
     ".env",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "credentials",
     "credentials.json",
     "secrets.json",
     "id_rsa",
     "id_ed25519",
+    "service-account.json",
+    "terraform.tfstate",
 }
 
 SENSITIVE_EXTENSIONS = {
@@ -18,23 +26,54 @@ SENSITIVE_EXTENSIONS = {
     ".key",
     ".p12",
     ".pfx",
+    ".jks",
+    ".keystore",
+    ".tfstate",
 }
 
+PROTECTED_BRANCHES = {
+    "main",
+    "master",
+    "develop",
+}
+
+PROTECTED_BRANCH_PREFIXES = (
+    "release/",
+)
+
 MAX_UNTRACKED_FILE_SIZE = 100_000
+GIT_COMMAND_TIMEOUT = 30
 
 
-def run_git(repository_path: str, *args: str) -> str:
-    """Execute a Git command inside the specified repository."""
+def run_git(
+    repository_path: str,
+    *args: str,
+    timeout: int = GIT_COMMAND_TIMEOUT,
+) -> str:
+    """Execute a bounded Git command inside the specified repository."""
 
-    result = subprocess.run(
-        ["git", *args],
-        cwd=repository_path,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
+        raise ValueError("Git command timeout must be a positive integer.")
+
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=repository_path,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"Git command timed out after {timeout} seconds."
+        ) from error
+    except OSError as error:
+        raise RuntimeError(
+            f"Could not execute Git command: {error}"
+        ) from error
 
     if result.returncode != 0:
         raise RuntimeError(
@@ -49,7 +88,7 @@ def calculate_diff_fingerprint(diff: str) -> str:
     """Return a SHA-256 fingerprint for a Git diff."""
 
     if not isinstance(diff, str):
-     raise TypeError("Git diff must be a string.")
+        raise TypeError("Git diff must be a string.")
 
     return hashlib.sha256(diff.encode("utf-8")).hexdigest()
 
@@ -66,6 +105,32 @@ def validate_repository(repository_path: str) -> Path:
         raise ValueError("Workspace is not a Git repository.")
 
     return root
+
+
+def _is_sensitive_path(relative: Path) -> bool:
+    """Determine whether a repository-relative path may contain secrets."""
+
+    parts = [part.lower() for part in relative.parts]
+    name = relative.name.lower()
+
+    if name in SENSITIVE_FILES:
+        return True
+
+    if name.startswith(".env"):
+        return True
+
+    if Path(name).suffix.lower() in SENSITIVE_EXTENSIONS:
+        return True
+
+    if ".aws" in parts and name == "credentials":
+        return True
+
+    return ".ssh" in parts and name in {
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    }
 
 
 def validate_file_path(root: Path, file_path: str) -> Path:
@@ -98,8 +163,10 @@ def validate_file_path(root: Path, file_path: str) -> Path:
 
     try:
         target.relative_to(root)
-    except ValueError:
-        raise ValueError("Access outside the repository is not allowed.")
+    except ValueError as error:
+        raise ValueError(
+            "Access outside the repository is not allowed."
+        ) from error
 
     if target == root:
         raise ValueError("A file path is required.")
@@ -109,13 +176,7 @@ def validate_file_path(root: Path, file_path: str) -> Path:
     if ".git" in parts:
         raise ValueError("Git metadata cannot be committed.")
 
-    name = relative.name.lower()
-
-    if (
-        name in SENSITIVE_FILES
-        or name.startswith(".env.")
-        or Path(name).suffix.lower() in SENSITIVE_EXTENSIONS
-    ):
+    if _is_sensitive_path(relative):
         raise ValueError(
             f"Sensitive file cannot be committed: {file_path}"
         )
@@ -162,6 +223,11 @@ def initialize_git_repository(repository_path: str) -> str:
         "*.key",
         "*.p12",
         "*.pfx",
+        "*.jks",
+        "*.keystore",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
     ]
 
     with exclude_file.open("a", encoding="utf-8") as file:
@@ -221,9 +287,6 @@ def _build_untracked_diff(
 ) -> tuple[list[str], list[str]]:
     """
     Build unified diffs for added text files.
-
-    This function is also used for staged added files so their
-    diff representation remains consistent before and after staging.
 
     Binary, oversized, invalid, and unsafe files require manual review.
     """
@@ -291,12 +354,7 @@ def get_change_report(repository_path: str) -> dict:
     """
     Collect workspace changes without staging them.
 
-    Added files are represented using the same custom unified-diff
-    format whether staged or untracked.
-
-    This prevents Git's staged diff formatting from changing the
-    reviewed fingerprint for newly added files.
-
+    Added files use a consistent custom unified-diff format.
     Unsupported changes require manual review.
     """
 
@@ -315,12 +373,11 @@ def get_change_report(repository_path: str) -> dict:
 
     added_paths = changes["added"]
 
-    # Exclude added files from Git's tracked diff.
-    # They are represented separately using our custom diff builder.
     diff_args = [
         "diff",
         "HEAD",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-renames",
         "--",
         ".",
@@ -336,8 +393,6 @@ def get_change_report(repository_path: str) -> dict:
         *diff_args,
     )
 
-    # Build a consistent diff for all added files.
-    # This works for both staged and unstaged added files.
     added_diffs, manual_review_reasons = _build_untracked_diff(
         root,
         added_paths,
@@ -384,7 +439,7 @@ def get_change_report(repository_path: str) -> dict:
 
 
 def generate_branch_name(ticket: str) -> str:
-    """Generate a safe Git branch name from a ticket."""
+    """Generate a unique, safe Git branch name from a ticket."""
 
     if not isinstance(ticket, str) or not ticket.strip():
         raise ValueError("Ticket cannot be empty.")
@@ -396,7 +451,24 @@ def generate_branch_name(ticket: str) -> str:
     if not slug:
         raise ValueError("Could not generate a valid branch name.")
 
-    return f"factory/{slug}"
+    unique_id = uuid.uuid4().hex[:8]
+
+    return f"factory/{slug}-{unique_id}"
+
+
+def is_protected_branch(branch_name: str) -> bool:
+    """Return whether automated commits or pushes are blocked on a branch."""
+
+    if not isinstance(branch_name, str):
+        return False
+
+    return (
+        branch_name in PROTECTED_BRANCHES
+        or any(
+            branch_name.startswith(prefix)
+            for prefix in PROTECTED_BRANCH_PREFIXES
+        )
+    )
 
 
 def create_feature_branch(
@@ -432,6 +504,53 @@ def create_feature_branch(
     return branch_name
 
 
+def _ensure_no_preexisting_staged_changes(root: Path) -> None:
+    """
+    Reject commits when the Git index already contains staged changes.
+
+    This prevents the factory from discarding or accidentally including
+    changes staged by another process or by the user.
+    """
+
+    staged_paths = run_git(
+        str(root),
+        "diff",
+        "--cached",
+        "--name-only",
+        "-z",
+    )
+
+    if staged_paths:
+        raise ValueError(
+            "The Git index already contains staged changes. "
+            "Commit blocked to preserve existing staged work. "
+            "Review or commit those changes separately before retrying."
+        )
+
+
+def _ensure_branch_is_not_protected(root: Path) -> str:
+    """Get the current branch and reject protected branches."""
+
+    current_branch = run_git(
+        str(root),
+        "branch",
+        "--show-current",
+    )
+
+    if not current_branch:
+        raise ValueError(
+            "Cannot automatically commit from a detached HEAD."
+        )
+
+    if is_protected_branch(current_branch):
+        raise ValueError(
+            f"Automated commits are blocked on protected branch: "
+            f"{current_branch}"
+        )
+
+    return current_branch
+
+
 def commit_changes(
     repository_path: str,
     commit_message: str,
@@ -442,21 +561,24 @@ def commit_changes(
     Commit explicitly approved paths only if the current diff matches
     the exact diff reviewed by the change reviewer.
 
-    The expected fingerprint is mandatory. The diff is checked before
-    staging and again after staging, immediately before committing.
+    The expected fingerprint is mandatory.
+
+    Pre-existing staged changes are rejected without being modified.
+    Git hooks are disabled for the automated commit.
+    Protected branches cannot receive automated commits.
     """
 
     root = validate_repository(repository_path)
 
-    # 1. Validate commit message.
+    # 1. Validate the commit message.
     if not isinstance(commit_message, str) or not commit_message.strip():
         raise ValueError("Commit message cannot be empty.")
 
-    # 2. Validate approved file list.
+    # 2. Validate the approved file list.
     if not isinstance(file_paths, list) or not file_paths:
         raise ValueError("At least one approved file path is required.")
 
-    # 3. Validate every approved path before checking the fingerprint.
+    # 3. Validate every approved path before checking branch protection.
     approved_paths = []
 
     for file_path in file_paths:
@@ -469,32 +591,28 @@ def commit_changes(
     # 4. Generate the current change report.
     current_report = get_change_report(str(root))
 
-    # 5. Reject repositories with no changes.
     if not current_report["has_changes"]:
         raise ValueError("No approved changes are available to commit.")
 
-    # 6. Reject changes that cannot be reviewed automatically.
     if not current_report["reviewable"]:
         raise ValueError(
             "Changes require manual review and cannot be committed automatically."
         )
 
-    # 7. Verify that every approved file is actually changed.
+    # 5. Require exact approval for every changed path.
     changed_paths = set(current_report["changed_paths"])
 
-    for approved_path in approved_paths:
-        if approved_path not in changed_paths:
-            raise ValueError(
-                f"Approved file is not currently changed: {approved_path}"
-            )
+    if not set(approved_paths).issubset(changed_paths):
+        raise ValueError(
+            "One or more approved files are not currently changed."
+        )
 
-    # 8. Require approval for every changed file.
     if set(approved_paths) != changed_paths:
         raise ValueError(
             "Approved file paths do not exactly match the current changed files."
         )
 
-    # 9. Validate the reviewed diff fingerprint.
+    # 6. Validate the reviewed diff fingerprint.
     if (
         not isinstance(expected_diff_sha256, str)
         or not re.fullmatch(r"[a-fA-F0-9]{64}", expected_diff_sha256)
@@ -505,17 +623,19 @@ def commit_changes(
 
     expected_diff_sha256 = expected_diff_sha256.lower()
 
-    # 10. Verify the current diff matches the approved review.
     if current_report["diff_sha256"] != expected_diff_sha256:
         raise ValueError(
             "The Git diff has changed since review. "
             "Commit blocked; the changes must be reviewed again."
         )
 
-    # 11. Clear pre-existing staged changes.
-    run_git(str(root), "reset", "--quiet")
+    # 7. Preserve pre-existing staged changes.
+    _ensure_no_preexisting_staged_changes(root)
 
-    # 12. Stage only explicitly approved paths.
+    # 8. Reject protected branches before staging anything.
+    current_branch = _ensure_branch_is_not_protected(root)
+
+    # 9. Stage only explicitly approved paths.
     run_git(
         str(root),
         "--literal-pathspecs",
@@ -525,19 +645,20 @@ def commit_changes(
         *approved_paths,
     )
 
+    # 10. Confirm that staging produced changes.
     staged_diff = run_git(
         str(root),
         "diff",
         "--cached",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-renames",
     )
 
     if not staged_diff:
-        run_git(str(root), "reset", "--quiet")
         raise ValueError("No approved changes were staged.")
 
-    # 13. Verify the complete workspace still matches the reviewed diff.
+    # 11. Recheck the workspace after staging.
     staged_report = get_change_report(str(root))
 
     if (
@@ -545,31 +666,51 @@ def commit_changes(
         or not staged_report["reviewable"]
         or staged_report["diff_sha256"] != expected_diff_sha256
     ):
-        run_git(str(root), "reset", "--quiet")
-
         raise ValueError(
             "The changes no longer match the reviewed diff after staging. "
             "Commit blocked; the changes must be reviewed again."
         )
 
-    # 14. Verify staged paths match approved paths.
+    # 12. Verify that the staged paths exactly match approved paths.
     if set(staged_report["changed_paths"]) != set(approved_paths):
-        run_git(str(root), "reset", "--quiet")
-
         raise ValueError(
             "Staged paths do not match the approved file paths. "
             "Commit blocked."
         )
 
-    # 15. Commit approved changes.
-    run_git(
+    # 13. Verify the branch has not changed during the operation.
+    latest_branch = run_git(
         str(root),
-        "commit",
-        "-m",
-        commit_message.strip(),
+        "branch",
+        "--show-current",
     )
 
-    commit_hash = run_git(str(root), "rev-parse", "HEAD")
+    if latest_branch != current_branch or is_protected_branch(latest_branch):
+        raise ValueError(
+            "The current branch changed during commit preparation. "
+            "Commit blocked."
+        )
+
+    # 14. Disable repository-controlled Git hooks for this commit.
+    with tempfile.TemporaryDirectory(
+        prefix="software-factory-empty-hooks-"
+    ) as hooks_directory:
+        run_git(
+            str(root),
+            "-c",
+            f"core.hooksPath={hooks_directory}",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            commit_message.strip(),
+        )
+
+    commit_hash = run_git(
+        str(root),
+        "rev-parse",
+        "HEAD",
+    )
 
     current_branch = run_git(
         str(root),

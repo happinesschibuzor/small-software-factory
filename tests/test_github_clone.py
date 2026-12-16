@@ -140,3 +140,34 @@ def test_clone_failure_cleans_destination(tmp_path):
         )
 
     assert not destination.exists()
+
+
+def test_clone_failure_redacts_token(tmp_path):
+    client = GitHubClient(token="secret-test-token")
+
+    destination = tmp_path / "repo"
+
+    def fake_subprocess_run(command, **kwargs):
+        destination.mkdir()
+
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=128,
+            stdout="",
+            stderr="Authentication failed: secret-test-token",
+        )
+
+    with patch(
+        "small_software_factory.github_client.subprocess.run",
+        side_effect=fake_subprocess_run,
+    ), pytest.raises(GitHubAPIError) as error:
+        client.clone_repository(
+            "test-user",
+            "software-factory-test",
+            str(destination),
+        )
+
+    assert "Authentication failed" in str(error.value)
+    assert "secret-test-token" not in str(error.value)
+    assert "[REDACTED]" in str(error.value)
+    assert not destination.exists()

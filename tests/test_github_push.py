@@ -146,7 +146,9 @@ def test_push_success(tmp_path):
         ]:
             return successful_git_result(command, "branch-ref")
 
-        if len(command) > 1 and command[1] == "push":
+        # Recognize the secure command:
+        # git -c core.hooksPath=<temporary-directory> push ...
+        if "push" in command:
             return successful_git_result(command, "branch pushed")
 
         raise AssertionError(f"Unexpected Git command: {command}")
@@ -169,13 +171,22 @@ def test_push_success(tmp_path):
     push_call = next(
         call
         for call in mock_run.call_args_list
-        if len(call.args[0]) > 1 and call.args[0][1] == "push"
+        if "push" in call.args[0]
     )
 
     command = push_call.args[0]
     environment = push_call.kwargs["env"]
 
+    assert command[0] == "git"
+    assert "-c" in command
+    assert any(
+        argument.startswith("core.hooksPath=")
+        for argument in command
+    )
+    assert command[command.index("push") + 1] == "--porcelain"
+    assert "force" not in command
     assert "test-token" not in " ".join(command)
+
     assert environment["GIT_PASSWORD"] == "test-token"
     assert environment["GIT_TERMINAL_PROMPT"] == "0"
 
