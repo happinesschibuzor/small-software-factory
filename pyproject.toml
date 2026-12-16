@@ -1,0 +1,28 @@
+[project]
+name = "small-software-factory"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Happiness Chibuzor", email = "happinesschib@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "docker>=7.2.0",
+    "openai>=3.69.1",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+]
+
+[project.scripts]
+small-software-factory = "small_software_factory:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
