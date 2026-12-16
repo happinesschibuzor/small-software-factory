@@ -1,6 +1,8 @@
 
 import json
+import os
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 from typing import ClassVar
@@ -47,6 +49,42 @@ class DockerSandbox:
 
         self.workspace: Path | None = None
         self.container = None
+
+    @staticmethod
+    def _make_workspace_container_accessible(
+        workspace: Path,
+    ) -> None:
+        """
+        Make the isolated workspace accessible to Docker's non-root user.
+
+        The workspace is a temporary copy, so these permission changes
+        do not affect the original repository.
+        """
+
+        for current_root, directories, files in os.walk(workspace):
+            root_path = Path(current_root)
+
+            os.chmod(root_path, 0o777)
+
+            # Make nested directories accessible before os.walk enters them.
+            for directory in directories:
+                directory_path = root_path / directory
+                os.chmod(directory_path, 0o777)
+
+            for filename in files:
+                file_path = root_path / filename
+
+                current_mode = file_path.stat().st_mode
+
+                # Preserve executable permissions where they already exist.
+                executable_bits = (
+                    0o111 if current_mode & 0o111 else 0
+                )
+
+                os.chmod(
+                    file_path,
+                    0o666 | executable_bits,
+                )
 
     def create_workspace(
         self,
@@ -98,6 +136,10 @@ class DockerSandbox:
                         "Git metadata is missing. "
                         "Cannot preserve repository history."
                     )
+
+            self._make_workspace_container_accessible(
+                self.workspace
+            )
 
         except Exception:
             shutil.rmtree(temporary_dir, ignore_errors=True)
